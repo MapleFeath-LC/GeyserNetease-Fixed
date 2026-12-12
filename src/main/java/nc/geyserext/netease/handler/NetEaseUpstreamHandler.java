@@ -24,7 +24,6 @@ import org.geysermc.geyser.GeyserImpl;
 import org.geysermc.geyser.api.event.bedrock.SessionInitializeEvent;
 import org.geysermc.geyser.event.type.SessionLoadResourcePacksEventImpl;
 import org.geysermc.geyser.network.GameProtocol;
-import org.geysermc.geyser.registry.BlockRegistries;
 import org.geysermc.geyser.registry.Registries;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.api.network.AuthType;
@@ -106,51 +105,52 @@ public class NetEaseUpstreamHandler extends UpstreamHandlerBase {
                 if (packet.getClientJwt() != null && !packet.getClientJwt().isEmpty()) {
                     try {
                         byte[] cd = EncryptionUtils.verifyClientData(packet.getClientJwt(), result.identityClaims().parsedIdentityPublicKey());
-                        if (cd != null) { BedrockClientData bcd = GeyserImpl.GSON.fromJson(new String(cd), BedrockClientData.class); bcd.setOriginalString(packet.getClientJwt()); session.setClientData(bcd); }
-                    } catch (Exception ignored) {}
+                        if (cd != null) {
+                            // 网易客机的 clientData 里没有 GameVersion，Floodgate 的 %floodgate_version% 会显示 N/A；
+                            // 在反序列化前补上协议版本对应的游戏版本号。
+                            com.google.gson.JsonObject root =
+                                com.google.gson.JsonParser.parseString(new String(cd)).getAsJsonObject();
+                            if (!root.has("GameVersion") || root.get("GameVersion").isJsonNull()
+                                    || root.get("GameVersion").getAsString().isBlank()) {
+                                root.addProperty("GameVersion", neteaseBedrockVersion(neteaseSession.protocolVersion()));
+                            }
+                            BedrockClientData bcd = GeyserImpl.GSON.fromJson(root, BedrockClientData.class);
+                            bcd.setOriginalString(packet.getClientJwt());
+                            session.setClientData(bcd);
+                        }
+                    } catch (Exception e) {
+                        if (NeteaseExtension.CONFIG != null && NeteaseExtension.CONFIG.debugMode())
+                            NeteaseExtension.warn("clientData parse failed: " + e.getMessage());
+                    }
                 }
                 if (session.getClientData() == null)
-                    session.setClientData(buildFakeClientData(name));
+                    session.setClientData(buildFakeClientData(name, neteaseBedrockVersion(neteaseSession.protocolVersion())));
+                String gameVersion = session.getClientData() == null ? "null" : session.getClientData().getGameVersion();
+                NeteaseExtension.info("NetEase player " + name + " clientData GameVersion=" + gameVersion);
 
                 startEncryptionHandshake(session, result.identityClaims().parsedIdentityPublicKey());
                 if (session.isClosed()) { session.forciblyCloseUpstream(); return PacketSignal.HANDLED; }
                 neteaseSession.setLoginDeferred(true);
             }
-        } catch (Exception e) { session.disconnect("disconnectionScreen.internalError.cantConnect"); NeteaseExtension.LOG.error("NetEase auth failed", e); return PacketSignal.HANDLED; }
+        } catch (Exception e) { session.disconnect("disconnectionScreen.internalError.cantConnect"); NeteaseExtension.error("NetEase auth failed", e); return PacketSignal.HANDLED; }
 
-        int spoofedVersion = GameProtocol.DEFAULT_BEDROCK_PROTOCOL;
-        var shared = BlockRegistries.BLOCKS.forVersion(spoofedVersion);
-        var blockMappings = shared;
-        try { blockMappings = nc.geyserext.netease.session.SpoofedUpstream.cloneBlockMappings(shared); }
-        catch (Throwable e) { NeteaseExtension.LOG.error("BlockMappings clone failed, using shared: " + e.getMessage()); }
-        session.setBlockMappings(blockMappings);
+        int clientVersion = neteaseSession != null ? neteaseSession.protocolVersion() : 0;
+        int spoofedVersion = clientVersion > 0 ? clientVersion : GameProtocol.DEFAULT_BEDROCK_PROTOCOL;
+        // 方块哈希表按协议版本缓存：同一版本只在首个玩家进服时构建一次，
+        // 补丁后的 BlockMappings 只读，可被该版本的所有会话共享。
+        nc.geyserext.netease.session.NeteaseBlockTables.Tables tables =
+            nc.geyserext.netease.session.NeteaseBlockTables.forVersion(spoofedVersion);
+        session.setBlockMappings(tables.mappings);
         session.setItemMappings(Registries.ITEMS.forVersion(spoofedVersion));
-
-        boolean patched = false;
-        try { patched = nc.geyserext.netease.session.SpoofedUpstream.patchAll(blockMappings); }
-        catch (Throwable e) { NeteaseExtension.LOG.error("BlockMappings Unsafe: " + e.getMessage()); }
-
-        int maxId = 0;
-        for (int i = 0; blockMappings.getDefinition(i) != null; i++) maxId = i;
-        int[] rtToHash = new int[maxId + 1];
-        boolean[] hValid = new boolean[maxId + 1];
-        for (int i = 0; i <= maxId; i++) {
-            var block = blockMappings.getDefinition(i);
-            if (block != null) {
-                var gb = (org.geysermc.geyser.registry.type.GeyserBedrockBlock) block;
-                if (gb.getState() != null) {
-                    rtToHash[i] = nc.geyserext.netease.util.BlockHashUtils.fnv1a32Nbt(gb.getState());
-                    hValid[i] = true;
-                }
-            }
-        }
 
         try {
             var spoofed = new nc.geyserext.netease.session.SpoofedUpstream(
-                session.getUpstream(), session.getUpstream().getSession(), rtToHash, hValid, patched, neteaseSession.uid());
+                session.getUpstream(), session.getUpstream().getSession(),
+                tables.rtToHash, tables.hashValid, tables.hashedDefinitions, tables.patched,
+                neteaseSession.uid(), spoofedVersion, session);
             java.lang.reflect.Field upF = org.geysermc.geyser.session.GeyserSession.class.getDeclaredField("upstream");
             upF.setAccessible(true); upF.set(session, spoofed);
-        } catch (Exception e) { NeteaseExtension.LOG.error("SpoofedUpstream inject failed: " + e.getMessage()); }
+        } catch (Exception e) { NeteaseExtension.error("SpoofedUpstream inject failed: " + e.getMessage()); }
 
         geyser.getSessionManager().addPendingSession(session);
         geyser.eventBus().fire(new SessionInitializeEvent(session));
@@ -211,7 +211,10 @@ public class NetEaseUpstreamHandler extends UpstreamHandlerBase {
             case HAVE_ALL_PACKS -> {
                 ResourcePackStackPacket sp = new ResourcePackStackPacket();
                 sp.setExperimentsPreviouslyToggled(false); sp.setForcedToAccept(false);
-                sp.setGameVersion(session.getClientData() != null ? session.getClientData().getGameVersion() : "1.21.40");
+                String clientGameVersion = session.getClientData() != null ? session.getClientData().getGameVersion() : null;
+                if (clientGameVersion == null || clientGameVersion.isBlank())
+                    clientGameVersion = neteaseBedrockVersion(neteaseSession.protocolVersion());
+                sp.setGameVersion(clientGameVersion);
                 sp.getResourcePacks().addAll(this.resourcePackLoadEvent.orderedPacks()); session.sendUpstreamPacket(sp);
             }
             case REFUSED -> session.disconnect("disconnectionScreen.resourcePack");
@@ -278,17 +281,42 @@ public class NetEaseUpstreamHandler extends UpstreamHandlerBase {
 
     public NeteaseSession neteaseSession() { return neteaseSession; }
 
-    private static BedrockClientData buildFakeClientData(String name) {
-        return GeyserImpl.GSON.fromJson(
-            "{\"GameVersion\":\"1.21.40\",\"LanguageCode\":\"en_us\",\"DeviceOS\":1," +
-            "\"DeviceModel\":\"NetEase\",\"ThirdPartyName\":\"" + name + "\"," +
-            "\"SkinId\":\"\",\"SkinData\":\"\",\"SkinImageWidth\":64,\"SkinImageHeight\":64," +
-            "\"CapeId\":\"\",\"CapeData\":\"\",\"CapeImageWidth\":64,\"CapeImageHeight\":32," +
-            "\"SkinGeometryData\":\"\",\"SkinResourcePatch\":\"\"," +
-            "\"SkinGeometryDataEngineVersion\":\"\",\"PlayFabId\":\"\"," +
-            "\"PersonaSkin\":false,\"PremiumSkin\":false,\"IsEditorMode\":false," +
-            "\"SkinColor\":\"#0\",\"ArmSize\":\"wide\",\"PersonaPieces\":[],\"PieceTintColors\":[]}",
-            BedrockClientData.class);
+    /** 取与协议版本对应的基岩版版本号（Floodgate 的版本显示用）。 */
+    private static String neteaseBedrockVersion(int protocolVersion) {
+        org.cloudburstmc.protocol.bedrock.codec.BedrockCodec codec =
+            nc.geyserext.netease.util.protocol.NeteaseCodecRegistry.getCodec(protocolVersion);
+        if (codec != null && codec.getMinecraftVersion() != null) return codec.getMinecraftVersion();
+        return GameProtocol.DEFAULT_BEDROCK_VERSION;
+    }
+
+    private static BedrockClientData buildFakeClientData(String name, String gameVersion) {
+        // 用 GSON 构建而不是拼字符串：玩家名里带引号/反斜杠时不会破坏 JSON。
+        com.google.gson.JsonObject root = new com.google.gson.JsonObject();
+        root.addProperty("GameVersion", gameVersion);
+        root.addProperty("LanguageCode", "en_us");
+        root.addProperty("DeviceOS", 1);
+        root.addProperty("DeviceModel", "NetEase");
+        root.addProperty("ThirdPartyName", name != null ? name : "");
+        root.addProperty("SkinId", "");
+        root.addProperty("SkinData", "");
+        root.addProperty("SkinImageWidth", 64);
+        root.addProperty("SkinImageHeight", 64);
+        root.addProperty("CapeId", "");
+        root.addProperty("CapeData", "");
+        root.addProperty("CapeImageWidth", 64);
+        root.addProperty("CapeImageHeight", 32);
+        root.addProperty("SkinGeometryData", "");
+        root.addProperty("SkinResourcePatch", "");
+        root.addProperty("SkinGeometryDataEngineVersion", "");
+        root.addProperty("PlayFabId", "");
+        root.addProperty("PersonaSkin", false);
+        root.addProperty("PremiumSkin", false);
+        root.addProperty("IsEditorMode", false);
+        root.addProperty("SkinColor", "#0");
+        root.addProperty("ArmSize", "wide");
+        root.add("PersonaPieces", new com.google.gson.JsonArray());
+        root.add("PieceTintColors", new com.google.gson.JsonArray());
+        return GeyserImpl.GSON.fromJson(root, BedrockClientData.class);
     }
 
     private static UUID toStableUUID(String rawIdentity, long neteaseUid) {

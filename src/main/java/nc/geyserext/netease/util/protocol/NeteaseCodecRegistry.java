@@ -11,6 +11,7 @@ import org.cloudburstmc.protocol.bedrock.codec.v686_netease.Bedrock_v686_NetEase
 import org.cloudburstmc.protocol.bedrock.codec.v766_netease.Bedrock_v766_NetEase;
 import org.cloudburstmc.protocol.bedrock.codec.v819_netease.Bedrock_v819_NetEase;
 import org.cloudburstmc.protocol.bedrock.codec.v860_netease.Bedrock_v860_NetEase;
+import org.cloudburstmc.protocol.bedrock.codec.v898_netease.Bedrock_v898_NetEase;
 import org.cloudburstmc.protocol.bedrock.data.EncodingSettings;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -25,6 +26,7 @@ public final class NeteaseCodecRegistry {
         register(Bedrock_v766_NetEase.CODEC);
         register(Bedrock_v819_NetEase.CODEC);
         register(Bedrock_v860_NetEase.CODEC);
+        register(Bedrock_v898_NetEase.CODEC);
     }
 
     private static void register(BedrockCodec c) {
@@ -37,4 +39,7 @@ public final class NeteaseCodecRegistry {
     }
 
     public static BedrockCodec getCodec(int version) { return CODECS.get(version); }
+
+    /** 已注册的网易协议版本（用于启动时后台预热方块哈希表）。 */
+    public static java.util.Set<Integer> supportedVersions() { return CODECS.keySet(); }
 }

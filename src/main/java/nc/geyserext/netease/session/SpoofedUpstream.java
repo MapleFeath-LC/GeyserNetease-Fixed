@@ -9,9 +9,9 @@ import nc.geyserext.netease.util.BlockHashUtils;
 import org.cloudburstmc.nbt.NbtMap;
 import org.cloudburstmc.protocol.bedrock.BedrockServerSession;
 import org.cloudburstmc.protocol.bedrock.data.definitions.BlockDefinition;
+import org.geysermc.geyser.session.GeyserSession;
 import org.cloudburstmc.protocol.bedrock.data.skin.SerializedSkin;
 import org.cloudburstmc.protocol.bedrock.packet.*;
-import org.geysermc.geyser.network.GameProtocol;
 import org.geysermc.geyser.registry.type.BlockMappings;
 import org.geysermc.geyser.registry.type.GeyserBedrockBlock;
 import org.geysermc.geyser.session.UpstreamSession;
@@ -21,21 +21,30 @@ import java.util.*;
 
 public class SpoofedUpstream extends UpstreamSession {
 
+    /** 方块网络 ID 是否使用哈希（网易客机要求 true）。置 false 用于对照实验。 */
+    private static final boolean HASHED_BLOCKS = true;
+
     private final UpstreamSession real;
+    private final GeyserSession session;
     private final int spoofedVersion;
     private final int[] rtToHash;
     private final boolean[] hValid;
+    /** 下标 = 运行时 ID，值为预构建的哈希方块定义（避免每个包新建对象）。 */
+    private final BlockDefinition[] hashedDefs;
     private final boolean hashing;
     private final long neteaseUid;
     private boolean skinConfirmed;
 
     public SpoofedUpstream(UpstreamSession real, BedrockServerSession s,
-            int[] rt, boolean[] hv, boolean hashing, long neteaseUid) {
+            int[] rt, boolean[] hv, BlockDefinition[] hd, boolean hashing, long neteaseUid,
+            int spoofedVersion, GeyserSession session) {
         super(s);
         this.real = real;
-        this.spoofedVersion = GameProtocol.DEFAULT_BEDROCK_PROTOCOL;
+        this.session = session;
+        this.spoofedVersion = spoofedVersion;
         this.rtToHash = rt;
         this.hValid = hv;
+        this.hashedDefs = hd;
         this.hashing = hashing;
         this.neteaseUid = neteaseUid;
     }
@@ -44,12 +53,83 @@ public class SpoofedUpstream extends UpstreamSession {
     @Override public int getProtocolVersion() { return spoofedVersion; }
     @Override public BedrockServerSession getSession() { return real.getSession(); }
     @Override public boolean isClosed() { return real.isClosed(); }
-    @Override public void sendPacket(BedrockPacket p) { real.sendPacket(rewrite(p)); hook(p, false); }
-    @Override public void sendPacketImmediately(BedrockPacket p) { real.sendPacketImmediately(rewrite(p)); hook(p, true); }
+    @Override public void sendPacket(BedrockPacket p) {
+        if (sendCooldownBar(p, false)) return;
+        real.sendPacket(rewrite(p));
+        hook(p, false);
+    }
+    @Override public void sendPacketImmediately(BedrockPacket p) {
+        if (sendCooldownBar(p, true)) return;
+        real.sendPacketImmediately(rewrite(p));
+        hook(p, true);
+    }
+
+    /** 冷却结束到清空动作栏之间的停顿：让满格能被看到。 */
+    private static final long COOLDOWN_CLEAR_DELAY_MS = 200;
+    /** 冷却条代号：新一次攻击会让上一轮排队中的清空动作失效。 */
+    private final java.util.concurrent.atomic.AtomicInteger cooldownGeneration =
+        new java.util.concurrent.atomic.AtomicInteger();
+    private volatile boolean cooldownActive;
+
+    /**
+     * 网易客户端不解析 Geyser 的 {@code geyseropt:cooldown:xxx} UI 数据，
+     * 会把整串文本显示在屏幕上方。这里截住该文本，改发一条进度条。
+     *
+     * @return true 表示已处理（原文本不再下发）
+     */
+    private boolean sendCooldownBar(BedrockPacket p, boolean immediate) {
+        if (!(p instanceof TextPacket text) || text.getType() != TextPacket.Type.TIP) return false;
+        String bar = nc.geyserext.netease.util.CooldownBar.rewriteUiData(text.getMessage());
+        if (bar == null) return false;
+
+        if (!bar.isEmpty()) {
+            cooldownGeneration.incrementAndGet();
+            cooldownActive = true;
+            sendTitle(SetTitlePacket.Type.ACTIONBAR, bar, immediate);
+            return true;
+        }
+
+        // 冷却结束：Geyser 最后下发的刻度到不了满格，先补满格，短暂停留后再清空。
+        if (!cooldownActive) {
+            sendTitle(SetTitlePacket.Type.ACTIONBAR, "", immediate);
+            return true;
+        }
+        cooldownActive = false;
+        final int generation = cooldownGeneration.incrementAndGet();
+        sendTitle(SetTitlePacket.Type.ACTIONBAR, nc.geyserext.netease.util.CooldownBar.fullBar(), immediate);
+        nc.geyserext.netease.util.NeteaseTimers.scheduleQuietly(new Runnable() {
+            @Override
+            public void run() {
+                if (cooldownGeneration.get() != generation) return; // 新一轮冷却已经开始
+                sendTitle(SetTitlePacket.Type.ACTIONBAR, "", false);
+            }
+        }, COOLDOWN_CLEAR_DELAY_MS);
+        return true;
+    }
+
+    private void sendTitle(SetTitlePacket.Type type, String text, boolean immediate) {
+        SetTitlePacket title = new SetTitlePacket();
+        title.setType(type);
+        title.setText(text);
+        title.setXuid("");
+        title.setPlatformOnlineId("");
+        if (immediate) real.sendPacketImmediately(title);
+        else real.sendPacket(title);
+    }
+
+    /** 把冷却提示里的 "˙" 字符换成进度条（副标题/动作栏）。 */
+    private static void rewriteCooldown(SetTitlePacket title) {
+        SetTitlePacket.Type type = title.getType();
+        if (type != SetTitlePacket.Type.ACTIONBAR && type != SetTitlePacket.Type.SUBTITLE) return;
+        String bar = nc.geyserext.netease.util.CooldownBar.rewriteTitle(title.getText());
+        if (bar != null) title.setText(bar);
+    }
 
     private BedrockPacket rewrite(BedrockPacket p) {
+        if (p instanceof SetTitlePacket title) { rewriteCooldown(title); return p; }
         if (!hashing) return p;
-        if (p instanceof UpdateBlockPacket ub) ub.setDefinition(wrapDef(ub.getDefinition()));
+        if (p instanceof UpdateBlockPacket ub && HASHED_BLOCKS)
+            ub.setDefinition(wrapDef(ub.getDefinition()));
         else if (p instanceof StartGamePacket sg) rewriteStartGame(sg);
         return p;
     }
@@ -88,7 +168,9 @@ public class SpoofedUpstream extends UpstreamSession {
     }
 
     private void rewriteStartGame(StartGamePacket sg) {
+        if (!HASHED_BLOCKS) return;
         sg.setBlockNetworkIdsHashed(true);
+        // 校验和必须为 0：调色板已按哈希重排，非 0 会与客户端算出的注册表不匹配。
         sg.setBlockRegistryChecksum(0L);
         List<NbtMap> pal = sg.getBlockPalette();
         if (pal == null || pal.isEmpty()) return;
@@ -107,6 +189,9 @@ public class SpoofedUpstream extends UpstreamSession {
         if (def == null) return null;
         int id = def.getRuntimeId();
         if (id >= 0 && id < hValid.length && hValid[id]) {
+            // 哈希定义按版本预构建，这里只做数组取值，不再每包新建对象。
+            if (hashedDefs != null && id < hashedDefs.length && hashedDefs[id] != null)
+                return hashedDefs[id];
             int h = rtToHash[id];
             return new BlockDefinition() { public int getRuntimeId() { return h; } };
         }

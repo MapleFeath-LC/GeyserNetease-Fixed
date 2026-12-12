@@ -1,0 +1,15 @@
+# Gradle / build outputs
+build/
+.gradle/
+.gradle-home/
+.localrepo/
+.probe/
+
+# IDE
+.idea/
+*.iml
+
+# Local machine files
+local.properties
+*.log
+.DS_Store

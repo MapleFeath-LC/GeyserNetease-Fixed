@@ -29,6 +29,8 @@ public class NeteaseServerInitializer extends BedrockServerInitializer {
 
     public NeteaseServerInitializer(GeyserImpl geyser, boolean rakCookie, boolean onlyNeteaseClients) {
         this.geyser = geyser; this.rakCookie = rakCookie; this.onlyNeteaseClients = onlyNeteaseClients;
+        // 监听器已启动说明方块注册表就绪：后台预热各网易版本的哈希表，首个玩家进服不再等构建。
+        nc.geyserext.netease.session.NeteaseBlockTables.preloadAsync();
     }
     public DefaultEventLoopGroup eventLoopGroup() { return elg; }
 

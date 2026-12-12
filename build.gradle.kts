@@ -12,6 +12,7 @@ java {
 }
 
 repositories {
+    maven { url = uri(".localrepo") }
     mavenCentral()
     maven("https://repo.opencollab.dev/main/")
     maven("https://repo.opencollab.dev/maven-snapshots/")

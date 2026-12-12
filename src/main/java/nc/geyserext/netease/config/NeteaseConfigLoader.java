@@ -24,12 +24,12 @@ public final class NeteaseConfigLoader {
                      Collections.emptyMap());
                  InputStream in = Files.newInputStream(fs.getPath("config.yml"))) {
                 w.write(new String(in.readAllBytes()));
-            } catch (Exception e) { ext.logger().error("Failed to create default config", e); return null; }
+            } catch (Exception e) { nc.geyserext.netease.NeteaseExtension.error("Failed to create default config", e); return null; }
         }
         try {
             return new ObjectMapper(new YAMLFactory())
                 .disable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
                 .readValue(f, NeteaseConfig.class);
-        } catch (IOException e) { ext.logger().error("Failed to load config", e); return null; }
+        } catch (IOException e) { nc.geyserext.netease.NeteaseExtension.error("Failed to load config", e); return null; }
     }
 }
